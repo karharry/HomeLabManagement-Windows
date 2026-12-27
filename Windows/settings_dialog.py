@@ -1,4 +1,4 @@
-"""Preferences dialog: Open at Login / Open Minimized. Mirrors App/SettingsPage.swift."""
+"""Preferences dialog: Open at Login / Start in tray / Start minimized. Mirrors App/SettingsPage.swift."""
 from __future__ import annotations
 
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QCheckBox, QLabel, QMessageBox, QFormLayout,
@@ -7,6 +7,14 @@ from PySide6.QtWidgets import (QDialog, QVBoxLayout, QCheckBox, QLabel, QMessage
 from core import store
 import prefs_autostart
 from version import __version__
+
+
+def start_mode() -> str:
+    """"tray", "minimized" or "none". Falls back to the legacy openMinimized flag (which hid to tray)."""
+    m = store.pref("startMode", None)
+    if m in ("tray", "minimized", "none"):
+        return m
+    return "tray" if store.pref("openMinimized", False) else "none"
 
 
 class SettingsDialog(QDialog):
@@ -21,13 +29,19 @@ class SettingsDialog(QDialog):
         self.login_check.toggled.connect(self._toggle_login)
         lay.addWidget(self.login_check)
 
-        self.minimized_check = QCheckBox("Open Minimized")
-        self.minimized_check.setChecked(bool(store.pref("openMinimized", False)))
-        self.minimized_check.toggled.connect(lambda v: store.set_pref("openMinimized", v))
+        mode = start_mode()
+        self.tray_check = QCheckBox("Start in tray")
+        self.tray_check.setChecked(mode == "tray")
+        self.minimized_check = QCheckBox("Start minimized")
+        self.minimized_check.setChecked(mode == "minimized")
+        # Mutually exclusive: ticking one clears the other.
+        self.tray_check.toggled.connect(lambda v: self._set_mode("tray", v))
+        self.minimized_check.toggled.connect(lambda v: self._set_mode("minimized", v))
+        lay.addWidget(self.tray_check)
         lay.addWidget(self.minimized_check)
 
-        note = QLabel("When on, HomeLab Management starts minimized to the system tray instead of "
-                       "opening a window right away.")
+        note = QLabel("Start in tray hides the window until you open it from the system tray icon. "
+                       "Start minimized opens the window already minimized to the taskbar. Pick one or neither.")
         note.setWordWrap(True)
         note.setStyleSheet("color: palette(mid); font-size: 13px;")
         lay.addWidget(note)
@@ -60,6 +74,14 @@ class SettingsDialog(QDialog):
 
         lay.addStretch(1)
         lay.addWidget(QLabel(f"HomeLab Management {__version__}"))
+
+    def _set_mode(self, mode: str, on: bool):
+        other = self.minimized_check if mode == "tray" else self.tray_check
+        if on:
+            other.blockSignals(True)
+            other.setChecked(False)
+            other.blockSignals(False)
+        store.set_pref("startMode", mode if on else "none")
 
     def _toggle_login(self, enabled: bool):
         if not prefs_autostart.set_enabled(enabled):
