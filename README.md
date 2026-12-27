@@ -30,6 +30,13 @@ The macOS version lives in its own repo: [HomeLabManagement-Mac](https://github.
   software, updates, event log, users, console
 - **macOS** (as a managed target): power & thermal, startup items, installed
   software, updates (softwareupdate + Homebrew), logs, users, console
+- **Proxmox VE**: guests (VMs/containers with start/stop/snapshot/clone/migrate/backup), hardware,
+  tasks, backups & content, cluster, network, firewall, users and updates over the REST API
+  (API token or password); optional SSH adds a console, apt upgrades and temperatures
+- **Bazzite / CachyOS**: gaming-oriented Linux with full CPU, GPU (NVIDIA/AMD/Intel) and sensor pages
+- **Available Updates**: one page and sidebar group showing pending OS / package / software updates
+  for every machine, with per-machine Check/Update and Update all
+- **Theme**: System / Light / Dark switch; **Start in tray** or **Start minimized** at login
 - **OPNsense**: CPU/memory/storage, network
   interfaces, services, DHCP leases, static DHCP/DNS host management
   (Dnsmasq), firmware update status — managed over OPNsense's native REST API

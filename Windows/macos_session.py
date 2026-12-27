@@ -99,7 +99,10 @@ fi
 UPDATES_SCRIPT = """
 softwareupdate -l 2>&1
 echo '---BREW---'
-command -v brew >/dev/null 2>&1 && brew outdated --json=v2 2>/dev/null
+if command -v brew >/dev/null 2>&1; then
+  HOMEBREW_NO_ENV_HINTS=1 brew update --quiet >/dev/null 2>&1
+  brew outdated --json=v2 2>/dev/null
+fi
 """
 
 WIREGUARD_STATUS_SCRIPT = """
@@ -281,7 +284,7 @@ def _parse_software_updates(text: str) -> list[UpdateItem]:
         if not t.startswith("* Label:"):
             continue
         name = t.replace("* Label:", "").strip()
-        out.append(UpdateItem(id=name, name=name, newVersion="", isSecurity=("security" in name.lower())))
+        out.append(UpdateItem(id=name, name=name, newVersion="", isSecurity=("security" in name.lower()), source="macOS"))
     return out
 
 
@@ -310,7 +313,10 @@ def _parse_brew_outdated(text: str) -> list[UpdateItem]:
                                    source="Homebrew"))
         return out
 
-    return items("formulae") + items("casks")
+    casks = items("casks")
+    for c in casks:
+        c.source = "Homebrew Cask"
+    return items("formulae") + casks
 
 
 def _parse_who(text: str) -> list[LoggedInUser]:
@@ -324,10 +330,32 @@ def _parse_who(text: str) -> list[LoggedInUser]:
     return out
 
 
+# Non-interactive SSH shells on macOS don't have Homebrew on PATH (it's added by login-shell profiles),
+# so `brew` looked "not installed" to every script. Prepend its usual locations to everything we run.
+BREW_PATH = 'export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/local/sbin:$PATH"\n'
+
+
+def brew_upgrade_script(password: str) -> str:
+    """`brew upgrade` over SSH has no terminal, but casks (uninstallers, pkg installers) call sudo. Give sudo a
+    throwaway SUDO_ASKPASS helper holding the SSH password (mode 700, deleted right after) so they can run."""
+    import base64
+    helper = base64.b64encode(f"#!/bin/sh\nprintf '%s\\n' {quote(password)}\n".encode()).decode()
+    return (f'AP=$(mktemp /tmp/hlm-askpass.XXXXXX) || exit 1\n'
+            f'trap \'rm -f "$AP"\' EXIT\n'
+            f'printf %s {helper} | base64 -D > "$AP"; chmod 700 "$AP"\n'
+            f'export SUDO_ASKPASS="$AP" HOMEBREW_NO_ENV_HINTS=1\n'
+            f'brew upgrade 2>&1\n')
+
+
+class _MacRunner(SSHRunner):
+    def sh(self, script: str, s, *args, **kwargs):
+        return super().sh(BREW_PATH + script, s, *args, **kwargs)
+
+
 class MacSession(MachineSession):
     def __init__(self, machine: Machine):
         super().__init__(machine)
-        self._runner = SSHRunner()
+        self._runner = _MacRunner()
         self._prev_net: Optional[tuple] = None
         self.has_docker = False
         self.has_tailscale = False
@@ -351,6 +379,7 @@ class MacSession(MachineSession):
         self.software_loaded = False
         self.updates: list[UpdateItem] = []
         self.updates_checked = False
+        self.can_install_updates = True  # Homebrew only; macOS system updates need a manual softwareupdate
         self.brew_outdated_count = 0
         self.users: list[LoggedInUser] = []
         self.log_lines: list[str] = []
@@ -610,11 +639,17 @@ class MacSession(MachineSession):
         self.submit(do, "software")
 
     # -- Updates --
+    def update_warning(self) -> str:
+        return ("macOS system updates are installed with softwareupdate and may restart this Mac automatically "
+                "(it needs the SSH user to be an admin and the volume owner on Apple silicon).")
+
     def refresh_updates(self):
         def do():
+            self.updates_error = None
             try:
-                t = self._runner.sh(UPDATES_SCRIPT, self._ssh())
-            except Exception:
+                t = self._runner.sh(UPDATES_SCRIPT, self._ssh(), timeout=600)
+            except Exception as e:
+                self.updates_error = f"Couldn't check for updates: {e}"
                 return
             parts = t.split("---BREW---")
             brew_items = _parse_brew_outdated(parts[1] if len(parts) > 1 else "")
@@ -625,14 +660,30 @@ class MacSession(MachineSession):
 
     def upgrade_all(self, on_done):
         on_done = self._main_thread(on_done)
+
         def do():
-            try:
-                out = self._runner.sh("brew upgrade 2>&1", self._ssh(), sudo=False, merge=True)
-            except Exception:
-                out = "Homebrew isn't installed, or the upgrade failed."
+            from ssh_runner import quote
+            parts = []
+            brew = [u for u in self.updates if u.source.startswith("Homebrew")]
+            osu = [u for u in self.updates if u.source == "macOS"]
+            if brew:
+                out = self._runner.sh(brew_upgrade_script(self._ssh().password), self._ssh(), sudo=False, merge=True,
+                                      timeout=3600)
+                if "command not found" in out:
+                    out = "Homebrew isn't installed on this Mac (looked in /opt/homebrew and /usr/local)."
+                parts.append("== Homebrew ==\n" + out)
+            ssh = self._ssh()
+            for u in osu:
+                # --user/--stdinpass lets Apple silicon authorize the install as the volume owner over SSH.
+                cmd = (f"printf '%s\\n' {quote(ssh.password)} | softwareupdate --install {quote(u.name)} "
+                       f"--agree-to-license --restart --user {quote(ssh.user)} --stdinpass 2>&1")
+                try:
+                    out = self._runner.sh(cmd, ssh, sudo=True, merge=True, timeout=3600)
+                except Exception as e:
+                    out = f"{e} (the Mac may be restarting to finish the update)"
+                parts.append(f"== {u.name} ==\n" + out)
             self.refresh_updates()
-            on_done("Note: macOS system updates still need “softwareupdate -i -a” run manually (it can "
-                     "require a restart). This ran “brew upgrade” for Homebrew packages:\n\n" + out)
+            on_done("\n\n".join(parts) or "Nothing to install.")
         self.submit(do)
 
     # -- Logs --

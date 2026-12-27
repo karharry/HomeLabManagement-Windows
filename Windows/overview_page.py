@@ -145,7 +145,7 @@ class OverviewPage(QWidget):
         self.grid = QGridLayout(self.inner)
         self.grid.setSpacing(14)
 
-        self.empty_label = QLabel("No machines yet. Add a TrueNAS, Linux, Windows, or Mac machine to get started.")
+        self.empty_label = QLabel("No machines yet. Add a TrueNAS, Linux, Bazzite/CachyOS, Windows, or Mac machine to get started.")
         self.empty_label.setAlignment(Qt.AlignCenter)
 
         self.cards: dict[str, MachineCard] = {}

@@ -86,7 +86,11 @@ cat /proc/meminfo
 echo '##NET'
 cat /proc/net/dev
 echo '##DF'
-df -PT -B1 -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 2>/dev/null | tail -n +2
+# A stalled network mount (CIFS/NFS to a rebooting NAS or Pi) makes df hang for minutes, which used to fail the whole
+# poll and flag the machine offline. Bound it, and fall back to local filesystems only.
+T=; command -v timeout >/dev/null 2>&1 && T='timeout -s KILL 10'
+DFX='-x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660'
+$T df -PT -B1 $DFX 2>/dev/null | tail -n +2 | grep . || $T df -PT -B1 $DFX -x cifs -x smb3 -x nfs -x nfs4 -x fuse.sshfs 2>/dev/null | tail -n +2
 echo '##SVC'
 systemctl list-units --type=service --all --plain --no-legend --no-pager 2>/dev/null
 echo '##ZPOOL'
@@ -103,6 +107,17 @@ command -v nvidia-smi >/dev/null 2>&1 && echo NVIDIA
 command -v virsh >/dev/null 2>&1 && echo LIBVIRT
 grep -qE 'vmx|svm' /proc/cpuinfo 2>/dev/null && echo VTX
 echo '##END'
+"""
+
+# Same trick as `checkupdates`: sync a throwaway copy of the sync dbs, so the real /var/lib/pacman is untouched
+# (a plain `pacman -Sy` risks partial upgrades, and PiKVM's root filesystem is read-only anyway).
+ARCH_CHECK_SCRIPT = r"""
+D=$(mktemp -d /tmp/hlm-pacdb.XXXXXX) || exit 0
+trap 'rm -rf "$D"' EXIT
+ln -s /var/lib/pacman/local "$D/local"
+cp -r /var/lib/pacman/sync "$D/" 2>/dev/null || mkdir -p "$D/sync"
+pacman -Sy --dbpath "$D" --logfile /dev/null >/dev/null 2>&1
+pacman -Qu --dbpath "$D" 2>/dev/null
 """
 
 PROCESSES_SCRIPT = "ps -eo pid,user:20,pcpu,pmem,comm --sort=-pcpu --no-headers | head -60\n"
@@ -276,6 +291,10 @@ def _parse_filesystems(lines: list[str]):
         if size <= 0:
             continue
         if f[0].startswith("/dev/loop") or f[6].startswith("/var/lib/docker") or f[6].startswith("/snap") or f[1] == "zfs":
+            continue
+        # Read-only image mounts (AppImage /tmp/.mount_*, squashfs/erofs, flatpak runtimes) are always 100% full.
+        if (f[1] in ("squashfs", "erofs", "iso9660", "overlay") or f[1].startswith("fuse.") and f[6].startswith(("/tmp/", "/run/user/"))
+                or f[6].startswith(("/tmp/.mount_", "/run/user/", "/run/media/")) and size == used):
             continue
         key = f[0] + f[6]
         if key in seen:
@@ -504,6 +523,7 @@ class LinuxSession(MachineSession):
         self.log_lines: list[str] = []
         self.updates: list[UpdateItem] = []
         self.updates_checked = False
+        self.can_install_updates = True
         self.cron_jobs: list[str] = []
         self.timers: list[str] = []
         self.pi_temp: Optional[float] = None
@@ -528,6 +548,9 @@ class LinuxSession(MachineSession):
         self._container_collector = SSHRunner()
         self._containers_active = False
         self._last_container_load_time = 0.0
+
+    def update_warning(self) -> str:
+        return "Kernel and system updates may need a reboot afterwards."
 
     @property
     def consoleIsAvailable(self):
@@ -1160,11 +1183,29 @@ class LinuxSession(MachineSession):
     def refresh_updates(self):
         def do():
             from core import MachineKind
-            cmd = "pacman -Qu 2>/dev/null" if self.machine.kind == MachineKind.arch else "apt list --upgradable 2>/dev/null | tail -n +2"
+            is_arch = self.machine.kind == MachineKind.arch
+            # The package lists are only as fresh as the last `apt update`; Cockpit/PackageKit refresh them,
+            # but nothing does on a plain server, so refresh them here (needs sudo, hence a separate call that
+            # may fail without hiding the list). Arch: checkupdates syncs a temp db, so it's safe (pacman -Sy isn't).
+            self.updates_error = None
+            if not is_arch:
+                try:
+                    out = self._runner.sh("export DEBIAN_FRONTEND=noninteractive; apt-get update -q 2>&1 | tail -5",
+                                          self._ssh(), sudo=True, merge=True, timeout=300)
+                    if "E:" in out or "password is required" in out or "not in the sudoers" in out:
+                        self.updates_error = "Couldn't refresh the package lists (apt update): " + " ".join(
+                            l for l in out.splitlines() if l.strip())[:300]
+                except Exception:
+                    pass
+            cmd = (ARCH_CHECK_SCRIPT if is_arch else
+                   "apt list --upgradable 2>/dev/null | tail -n +2; echo '---RB---'; [ -e /var/run/reboot-required ] && echo yes")
             try:
-                t = self._runner.sh(cmd, self._ssh())
-            except Exception:
+                t = self._runner.sh(cmd, self._ssh(), sudo=is_arch, timeout=300)
+            except Exception as e:
+                self.updates_error = f"Couldn't check for updates: {e}"
                 return
+            t, _, rb = t.partition("---RB---")
+            self.reboot_required = "yes" in rb
             self.updates = _parse_pacman_updates(t) if self.machine.kind == MachineKind.arch else _parse_apt_updates(t)
             self.updates_checked = True
         self.submit(do, "updates")
@@ -1173,10 +1214,15 @@ class LinuxSession(MachineSession):
         on_done = self._main_thread(on_done)
         def do():
             from core import MachineKind
-            cmd = ("pacman -Syu --noconfirm" if self.machine.kind == MachineKind.arch else
-                   "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get -y upgrade")
+            flatpak = "; command -v flatpak >/dev/null 2>&1 && flatpak update -y --noninteractive 2>&1"
+            # PiKVM (Arch) mounts / read-only: its `rw`/`ro` helpers remount it around the upgrade.
+            rw, ro = "command -v rw >/dev/null 2>&1 && rw; ", "; command -v ro >/dev/null 2>&1 && ro"
+            cmd = (rw + "pacman -Syu --noconfirm 2>&1" + flatpak + ro if self.machine.kind == MachineKind.arch else
+                   "export DEBIAN_FRONTEND=noninteractive; apt-get update && "
+                   "apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade" + flatpak +
+                   "; [ -e /var/run/reboot-required ] && echo '*** A reboot is required to finish this update.'")
             try:
-                out = self._runner.sh(cmd, self._ssh(), sudo=True, merge=True)
+                out = self._runner.sh(cmd, self._ssh(), sudo=True, merge=True, timeout=3600)
             except Exception as e:
                 out = str(e)
             self.refresh_updates()

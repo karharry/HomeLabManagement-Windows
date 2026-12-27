@@ -68,8 +68,12 @@ def main():
     model.start_all()
     QTimer.singleShot(5000, lambda: window.check_updates(False))
 
-    if store.pref("openMinimized", False):
+    from settings_dialog import start_mode
+    mode = start_mode()
+    if mode == "tray" and tray.isSystemTrayAvailable():
         window.hide()
+    elif mode == "minimized":
+        window.showMinimized()
     else:
         window.show()
 

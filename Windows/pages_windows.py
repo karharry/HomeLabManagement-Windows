@@ -128,8 +128,8 @@ class WindowsGPUPage(SessionPage):
                 item.widget().setParent(None)
         s = self.session
         if not s.gpus:
-            self.lay.insertWidget(0, QLabel("No GPU found — Windows didn't report a display adapter, or the "
-                                             "GPU performance counters aren't available."))
+            self.lay.insertWidget(0, QLabel("No GPU found — the machine didn't report a display adapter, or the "
+                                             "GPU performance counters / sysfs entries aren't available."))
             return
         for g in s.gpus:
             self.lay.insertWidget(self.lay.count() - 1, self._adapter_widget(g))
@@ -249,6 +249,11 @@ class WindowsSensorsPage(SessionPage):
             return (f"Couldn't reach LibreHardwareMonitor's Remote Web Server at port {s.machine.lhmPort}. "
                     "Make sure it's checked in LibreHardwareMonitor's Options menu and the app is still "
                     "running, then check this machine's Edit sheet for the right port.")
+        if s.machine.kind.value == "proxmox":
+            return s.hw_error or "No hwmon sensors found over SSH. Install lm-sensors on the node and run sensors-detect."
+        if s.machine.kind.value == "bazzite":
+            return ("No hwmon sensors found. Make sure the kernel has loaded the sensor drivers "
+                    "(k10temp/coretemp, amdgpu, nct6775, ...); `sensors-detect` from lm_sensors can help.")
         return ("Windows doesn't expose temperatures, fan speeds or voltages on its own. In "
                 "LibreHardwareMonitor, check “Remote Web Server” under Options and set its port in "
                 "this machine's Edit sheet.")

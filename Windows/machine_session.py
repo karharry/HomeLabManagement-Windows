@@ -15,6 +15,7 @@ signal emission to the main thread's event loop since the receiver (a QWidget) l
 from __future__ import annotations
 
 import history
+import logging
 import queue
 import threading
 import time
@@ -31,6 +32,8 @@ class MachineSession(QObject):
     _invoke = Signal(object)       # carries a zero-arg callable to run on the main/GUI thread
 
     HISTORY_LENGTH = 90
+    can_install_updates = False  # True when upgrade_all() really installs from here
+    reboot_required = False      # set by update checks/installs when a restart is needed to finish
 
     def __init__(self, machine: Machine):
         super().__init__()
@@ -60,6 +63,11 @@ class MachineSession(QObject):
         self.last_refresh = None
         self.failed_since: Optional[float] = None  # monotonic time of the first failure in a row
         self.action_error_text: Optional[str] = None
+
+        # Pending-update data, filled by each kind's refresh_updates(); read by the Available Updates page.
+        self.updates: list = []
+        self.updates_checked = False
+        self.updates_error: Optional[str] = None
 
         self.services: list[ServiceRow] = []
         self.services_loaded = False
@@ -107,7 +115,7 @@ class MachineSession(QObject):
 
     @property
     def effective_ssh_port(self) -> int:
-        return self.machine.sshPort if self.kind == MachineKind.truenas else self.machine.port
+        return self.machine.sshPort if self.kind in (MachineKind.truenas, MachineKind.proxmox) else self.machine.port
 
     @property
     def alerts(self) -> list[AlertItem]:
@@ -129,7 +137,7 @@ class MachineSession(QObject):
         for item in self.storage:
             if not item.healthy:
                 a.append(AlertItem(id=f"unhealthy-{item.id}", level=AlertItem.CRITICAL,
-                                    title=f"{item.title}: {item.statusText}", detail=item.subtitle))
+                                    title=f"{item.title} is not healthy", detail=f"Pool status: {item.subtitle}"))
         if self.mem_total > 0 and self.mem_used_fraction >= mem_warn:
             a.append(AlertItem(id="mem", level=AlertItem.WARNING,
                                 title=f"Memory is {int(self.mem_used_fraction * 100)}% used",
@@ -221,6 +229,20 @@ class MachineSession(QObject):
     def refresh_services(self):
         pass
 
+    def refresh_updates(self):
+        pass
+
+    def update_warning(self) -> str:
+        """Extra sentence for the install-confirmation dialog (restarts, connectivity risk, ...)."""
+        return ""
+
+    def installable_updates(self) -> list:
+        """The pending updates upgrade_all() would actually install (a subset of `updates` for some kinds)."""
+        return list(self.updates) if self.can_install_updates else []
+
+    def upgrade_all(self, on_done):
+        on_done("Installing updates isn't offered for this machine from here.")
+
     def refresh_processes(self):
         pass
 
@@ -269,11 +291,14 @@ class MachineSession(QObject):
                     self.updated.emit(topic)
 
     def _run_poll(self) -> bool:
+        before = self.state.kind
         try:
             ok = self._poll()
         except Exception as e:
             self.state = ConnectionState(ConnectionState.FAILED, str(e))
             ok = False
+        if self.state.kind != before and ConnectionState.FAILED in (before, self.state.kind):
+            logging.info("%s: %s -> %s %s", self.display_name, before, self.state.kind, self.state.message)
         if ok:
             self.failed_since = None
             history.record(self)
@@ -291,9 +316,15 @@ def make_session(machine: Machine) -> MachineSession:
     if machine.kind in (MachineKind.debian, MachineKind.raspios, MachineKind.arch):
         from linux_session import LinuxSession
         return LinuxSession(machine)
+    if machine.kind == MachineKind.bazzite:
+        from gaming_session import GamingLinuxSession
+        return GamingLinuxSession(machine)
     if machine.kind == MachineKind.windows:
         from windows_session import WindowsSession
         return WindowsSession(machine)
+    if machine.kind == MachineKind.proxmox:
+        from proxmox_session import ProxmoxSession
+        return ProxmoxSession(machine)
     if machine.kind == MachineKind.opnsense:
         from opnsense_session import OPNsenseSession
         return OPNsenseSession(machine)

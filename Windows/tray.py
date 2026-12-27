@@ -6,6 +6,8 @@ status at a glance and jumps to it on click — flagged here, not silently dropp
 """
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction, QIcon, QPixmap, QPainter, QColor
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QApplication
@@ -38,6 +40,7 @@ class TrayIcon(QSystemTrayIcon):
         self._machine_actions: dict[str, QAction] = {}
         self._prev_online: dict[str, bool] = {}   # only machines whose first poll has finished
         self._prev_alerts: dict[str, set] = {}
+        self._offline_notified: set[str] = set()   # machines we've already announced as offline
         self._timer = QTimer()
         self._timer.timeout.connect(self._refresh)
         self._timer.start(15000)
@@ -56,12 +59,20 @@ class TrayIcon(QSystemTrayIcon):
     def _rebuild_menu(self, sessions):
         self._menu.clear()
         self._machine_actions.clear()
-        self._menu.addAction("Open HomeLab Management", self._show_window)
+        self._menu.addAction("Show Window", self._show_window)
+        self._menu.addAction("Hide Window", self.main_window.hide)
         self._menu.addSeparator()
-        for s in sessions:
-            self._machine_actions[s.id] = self._menu.addAction("", lambda sid=s.id: self._select(sid))
+        if sessions:
+            for s in sessions:
+                self._machine_actions[s.id] = self._menu.addAction("", lambda sid=s.id: self._select(sid))
+        else:
+            self._menu.addAction("No machines yet").setEnabled(False)
         self._menu.addSeparator()
-        self._menu.addAction("Quit", QApplication.quit)
+        self._menu.addAction("Preferences…", self._open_preferences)
+        self._menu.addAction("Check for Updates…", lambda: self.main_window.check_updates(True))
+        self._menu.addSeparator()
+        self._menu.addAction("Quit HomeLab Management", QApplication.quit)
+        self._menu_built = True
 
     def _notify(self, sessions):
         """Toasts on offline/online transitions and newly raised alerts (not on startup)."""
@@ -73,20 +84,27 @@ class TrayIcon(QSystemTrayIcon):
                 continue
             online = state == ConnectionState.CONNECTED
             ids = {a.id for a in s.alerts}
-            if s.id in self._prev_online:
-                if online != self._prev_online[s.id]:
-                    self.showMessage(s.display_name, "Back online" if online else f"Went offline: {s.state.message}",
-                                     QSystemTrayIcon.Information if online else QSystemTrayIcon.Warning, 6000)
-                else:
-                    for a in s.alerts:
-                        if a.id not in self._prev_alerts[s.id] and a.id != "offline":
-                            self.showMessage(f"{s.display_name}: {a.title}", a.detail, QSystemTrayIcon.Warning, 6000)
+            # One failed poll (a Pi stalling for a minute, a hung network mount, Wi-Fi blip) isn't an outage: only
+            # announce it once the machine has been unreachable for the "Offline alert after" setting (at least 90 s).
+            grace = max(float(store.pref("alertOfflineMinutes", 0)) * 60, 90.0)
+            if (not online and s.id not in self._offline_notified and s.failed_since is not None
+                    and time.monotonic() - s.failed_since >= grace):
+                self._offline_notified.add(s.id)
+                self.showMessage(s.display_name, f"Went offline: {s.state.message}", QSystemTrayIcon.Warning, 6000)
+            elif online and s.id in self._offline_notified:
+                self._offline_notified.discard(s.id)
+                self.showMessage(s.display_name, "Back online", QSystemTrayIcon.Information, 6000)
+            elif online and s.id in self._prev_online:
+                for a in s.alerts:
+                    if a.id not in self._prev_alerts[s.id] and a.id != "offline":
+                        self.showMessage(f"{s.display_name}: {a.title}", a.detail, QSystemTrayIcon.Warning, 6000)
             self._prev_online[s.id] = online
-            self._prev_alerts[s.id] = ids
+            if online:
+                self._prev_alerts[s.id] = ids
 
     def _refresh(self):
         sessions = self.model.ordered_sessions
-        if list(self._machine_actions) != [s.id for s in sessions]:
+        if not getattr(self, "_menu_built", False) or list(self._machine_actions) != [s.id for s in sessions]:
             self._rebuild_menu(sessions)
         self._notify(sessions)
         any_alert = False
@@ -101,6 +119,10 @@ class TrayIcon(QSystemTrayIcon):
                           + (f", {len(alerts)} alert(s)" if alerts else ""))
         self.setIcon(_dot_icon(QColor("orange") if any_alert else QColor("green" if sessions else "gray")))
         self.setToolTip("HomeLab Management\n" + ("\n".join(lines) if lines else "No machines yet"))
+
+    def _open_preferences(self):
+        self._show_window()
+        self.main_window._show_preferences()
 
     def _select(self, machine_id: str):
         self.model.select(machine_id)
