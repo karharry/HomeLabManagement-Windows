@@ -1,7 +1,9 @@
 # HomeLab Management — Windows
 
 A PySide6 (Qt) port of the macOS app (now in [HomeLabManagement-Mac](https://github.com/karharry/HomeLabManagement-Mac)), built independently per
-platform but covering the same machine kinds and pages. See the
+platform but covering the same machine kinds and pages. A Linux build of the same code lives in
+[HomeLabManagement-Linux](https://github.com/karharry/HomeLabManagement-Linux) (it adds Bazzite / CachyOS-specific
+modules; the features it shares with this app are kept in sync). See the
 [top-level README](../README.md) for the feature list and installation
 instructions — this file covers the Windows build specifically.
 
@@ -43,10 +45,11 @@ Mirrors the Swift app's structure rather than redesigning it:
 - `truenas_client.py` — a synchronous JSON-RPC-over-WebSocket client for
   TrueNAS SCALE's middleware API
 - `truenas.py`, `linux_session.py`, `windows_session.py`, `macos_session.py`,
-  `opnsense_session.py` — one session class per managed machine kind; the
+  `opnsense_session.py`, `proxmox_session.py`, `gaming_session.py` — one session class per managed machine kind; the
   SSH-based ones each own the remote script(s) they send and the parser for
   what comes back, while OPNsense talks to its native REST API instead
-  (`opnsense_client.py`, API key/secret over HTTP Basic auth)
+  (`opnsense_client.py`, API key/secret over HTTP Basic auth); Proxmox VE likewise uses its REST API
+  (`proxmox_client.py`, API token or ticket login) with optional SSH
 - `docker_.py`, `wireguard_.py`, `tailscale_.py`, `fan_client.py`,
   `pihole_client.py` — parsers/clients shared across machine kinds; the
   Pi-hole client talks to v6's REST API (session-token auth) for live query
@@ -55,7 +58,8 @@ Mirrors the Swift app's structure rather than redesigning it:
 - `machine_session.py` — the base class every session inherits: a dedicated
   background thread per machine (polling + on-demand actions), communicating
   back to the Qt main thread via signals
-- `app_model.py` — owns the machine list and one session per machine
+- `app_model.py` — owns the machine list and one session per machine, and the hourly pending-update checks
+- `updates_overview.py`, `pages_updates.py` — the cross-machine "Available Updates" sidebar group and page
 - `tls_pin.py` - trust-on-first-use pinning of self-signed HTTPS/WSS certificates (OPNsense, TrueNAS)
 - `history.py`, `wol.py`, `update_check.py` - sample history (SQLite), Wake-on-LAN, GitHub release check
 - `main_window.py`, `overview_page.py`, `machine_editor.py`,
@@ -63,9 +67,9 @@ Mirrors the Swift app's structure rather than redesigning it:
   the add/edit dialog, preferences, and the system tray icon
 - `pages_*.py` — one module per feature area (dashboard/storage/processes,
   TrueNAS apps/VMs/fan/VPN, Linux Pi-hole/PiKVM/Tailscale, Windows CPU/GPU/
-  sensors, macOS power, generic WireGuard VPN, …)
+  sensors, macOS power, Proxmox, Bazzite/CachyOS, generic WireGuard VPN, …)
 - `theme.py` — dark/light theming that follows the Windows system setting
-  live, since Qt has no SwiftUI-style automatic appearance
+  live (or a manual System/Light/Dark choice), since Qt has no SwiftUI-style automatic appearance
 
 Each machine kind's data layer (scripts + parsers) was checked against
 realistic sample output for every parser, and every page was exercised
