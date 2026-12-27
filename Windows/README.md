@@ -25,7 +25,7 @@ samples) and `homelab.log`.
 ## Building
 
 ```powershell
-.uild.ps1
+.\build.ps1
 ```
 
 Runs the tests, then produces `dist\HomeLabManagement\HomeLabManagement.exe` (one-folder build, starts
