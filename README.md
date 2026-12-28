@@ -52,6 +52,41 @@ The macOS and Linux versions live in their own repos: [HomeLabManagement-Mac](ht
   WidgetKit equivalent
 - **Open at Login** / **Open Minimized** options on both platforms
 
+## Checking for and installing updates
+
+Update management is a core part of the app. **Available Updates** in the sidebar (with a
+count of everything pending) lists, across all your machines, the OS, package and software
+updates waiting to be installed. The app checks every machine hourly and on demand (**Check
+for updates**), and each machine also has its own Updates page.
+
+From there you can update one machine or **Update all machines**. The app installs the
+updates over SSH, or through the machine's own API for TrueNAS and OPNsense, and shows the
+result per machine:
+
+- **Linux**: `apt`, or `pacman` on Arch and CachyOS, plus `rpm-ostree` and Flatpak on Bazzite
+- **macOS**: `softwareupdate` plus Homebrew (`brew upgrade`, casks included)
+- **Windows**: Windows Update and `winget`
+- **TrueNAS SCALE** and **OPNsense** (firmware)
+- **Proxmox VE** (`apt`, needs SSH enabled on the machine; the API can't upgrade)
+
+Before anything runs you see a confirmation that names the machines and warns about the ones
+that may restart. Machines that need a reboot afterwards show "A restart is needed" with a
+**Restart** button; the app never reboots a machine on its own, except where the update itself
+does (macOS `softwareupdate`, OPNsense kernel/base updates).
+
+Caveats:
+
+- Windows targets install Windows Update through a one-shot scheduled task running as SYSTEM
+  (the Update Agent refuses remote installs), logged to
+  `C:\ProgramData\HomeLabManagement\wu-install.log`; `winget` must be reachable by the SSH
+  user. Checking Windows targets is best effort over SSH.
+- Linux and Bazzite installs need the SSH user to be able to `sudo`.
+- Installs can run for a long time (the SSH read timeout is an hour) and change real systems:
+  read the confirmation, and keep backups.
+
+The app's own updates are separate: *File → Check for Updates* looks for a newer release of
+this app on GitHub.
+
 ## Installation
 
 Download `HomeLabManagement.exe` from the [Releases](../../releases) page and
